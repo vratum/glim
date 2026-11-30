@@ -1,5 +1,7 @@
 #include <glim/odometry/odometry_estimation_imu.hpp>
 
+#include <algorithm>
+#include <iterator>
 #include <spdlog/spdlog.h>
 
 #include <gtsam/inference/Symbol.h>
@@ -13,6 +15,7 @@
 #include <glim/util/config.hpp>
 #include <glim/util/convert_to_string.hpp>
 #include <glim/common/imu_integration.hpp>
+#include <glim/common/imu_coverage.hpp>
 #include <glim/common/imu_validation.hpp>
 #include <glim/common/cloud_deskewing.hpp>
 #include <glim/common/cloud_covariance_estimation.hpp>
@@ -140,9 +143,22 @@ void OdometryEstimationIMU::insert_imu(const double stamp, const Eigen::Vector3d
     init_estimation->insert_imu(stamp, linear_acc, angular_vel);
   }
   imu_integration->insert_imu(stamp, linear_acc, angular_vel);
+  if (!init_estimation && GlobalConfig::instance()->param<double>("meta", "imu_continuity_max_gap_sec", 0.0) > 0.0) {
+    const auto& queue = imu_integration->imu_data_in_queue();
+    const auto keep = std::lower_bound(queue.begin(), queue.end(), stamp - 3.0,
+                                       [](const auto& sample, double time) { return sample[0] < time; });
+    if (keep != queue.begin()) imu_integration->erase_imu_data(std::distance(queue.begin(), keep));
+  }
 }
 
 EstimationFrame::ConstPtr OdometryEstimationIMU::insert_frame(const PreprocessedFrame::Ptr& raw_frame, std::vector<EstimationFrame::ConstPtr>& marginalized_frames) {
+  const double max_imu_gap = GlobalConfig::instance()->param<double>("meta", "imu_continuity_max_gap_sec", 0.0);
+  const auto imu_stamp = [](const auto& sample) { return sample[0]; };
+  if (max_imu_gap > 0.0 && !has_imu_coverage(imu_integration->imu_data_in_queue(), imu_stamp,
+                                          raw_frame->stamp, raw_frame->scan_end_time, max_imu_gap)) {
+    logger->warn("withholding LiDAR scan with incomplete IMU coverage (stamp={:.6f})", raw_frame->stamp);
+    return nullptr;
+  }
   if (raw_frame->size()) {
     logger->trace("insert_frame points={} times={} ~ {}", raw_frame->size(), raw_frame->times.front(), raw_frame->times.back());
   } else {
@@ -261,17 +277,39 @@ EstimationFrame::ConstPtr OdometryEstimationIMU::insert_frame(const Preprocessed
 
   // IMU integration between LiDAR scans (inter-scan)
   int num_imu_integrated = 0;
-  const int imu_read_cursor = imu_integration->integrate_imu(last_stamp, raw_frame->stamp, last_imu_bias, &num_imu_integrated);
-  imu_integration->erase_imu_data(imu_read_cursor);
+  const bool imu_continuous = max_imu_gap <= 0.0 || has_imu_coverage(
+    imu_integration->imu_data_in_queue(), imu_stamp, last_stamp, raw_frame->stamp, max_imu_gap);
+  if (imu_continuous) {
+    const int cursor = imu_integration->integrate_imu(last_stamp, raw_frame->stamp, last_imu_bias, &num_imu_integrated);
+    imu_integration->erase_imu_data(cursor);
+  } else {
+    const auto& queue = imu_integration->imu_data_in_queue();
+    const auto next = std::upper_bound(queue.begin(), queue.end(), raw_frame->stamp,
+                                       [&](double stamp, const auto& sample) { return stamp < imu_stamp(sample); });
+    imu_integration->erase_imu_data(std::distance(queue.begin(), next));
+    logger->warn("skipping IMU factor across discontinuity ({:.6f} to {:.6f})", last_stamp, raw_frame->stamp);
+  }
   logger->trace("num_imu_integrated={}", num_imu_integrated);
 
   // IMU state prediction
-  gtsam::NavState predicted_nav_world_imu = imu_integration->integrated_measurements().predict(last_nav_world_imu, last_imu_bias);
+  gtsam::NavState predicted_nav_world_imu = last_nav_world_imu;
+  if (imu_continuous) {
+    predicted_nav_world_imu = imu_integration->integrated_measurements().predict(last_nav_world_imu, last_imu_bias);
+  } else {
+    // A bounded constant-velocity seed is only a starting point for LiDAR
+    // registration. It never creates an IMU factor across missing samples.
+    const double dt = std::clamp(raw_frame->stamp - last_stamp, 0.0, 1.0);
+    if (last_v_world_imu.allFinite() && last_v_world_imu.norm() <= 35.0) {
+      predicted_nav_world_imu = gtsam::NavState(
+        gtsam::Pose3(last_T_world_imu.rotation(), last_T_world_imu.translation() + dt * last_v_world_imu),
+        last_v_world_imu);
+    }
+  }
   gtsam::Pose3 predicted_T_world_imu = predicted_nav_world_imu.pose();
   gtsam::Vector3 predicted_v_world_imu = predicted_nav_world_imu.velocity();
 
   // Overwrite the predicted state with the last states if no IMU data is available
-  if (num_imu_integrated < 2 && last > 1) {
+  if (imu_continuous && num_imu_integrated < 2 && last > 1) {
     const Eigen::Isometry3d T_delta = frames[last - 1]->T_world_imu.inverse() * frames[last]->T_world_imu;
     predicted_T_world_imu = gtsam::Pose3((frames[last]->T_world_imu * T_delta).matrix());
     predicted_v_world_imu = frames[last]->v_world_imu;
